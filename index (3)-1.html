@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Misión Cooperativa: Snake</title>
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; touch-action: none; font-family: 'Courier New', sans-serif; }
+        
+        /* BLOQUEO VERTICAL */
+        #rotate-msg {
+            display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #111; color: #ff3333; z-index: 9999;
+            flex-direction: column; justify-content: center; align-items: center; text-align: center;
+        }
+        @media (orientation: portrait) { #rotate-msg { display: flex; } }
+
+        canvas { display: block; width: 100%; height: 100%; }
+
+        /* UI */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none;
+        }
+        .top-bar {
+            background: rgba(0, 20, 0, 0.7); padding: 10px; display: flex; justify-content: space-between;
+            color: #0f0; text-shadow: 0 0 5px #0f0; font-weight: bold; border-bottom: 1px solid #0f0;
+        }
+        
+        /* MENSAJES CENTRO */
+        #center-msg {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            text-align: center; color: white; text-shadow: 0 0 10px black;
+        }
+        .waiting { color: #ffff00; font-size: 24px; animation: blink 1s infinite; }
+        
+        /* JOYSTICK */
+        #joystick-zone {
+            position: absolute; bottom: 30px; left: 30px; width: 150px; height: 150px;
+            background: rgba(255, 255, 255, 0.1); border-radius: 50%;
+            pointer-events: auto; /* Habilitar toque */
+            border: 2px solid rgba(0, 255, 0, 0.3);
+            touch-action: none;
+        }
+        #stick {
+            position: absolute; top: 50%; left: 50%; width: 50px; height: 50px;
+            background: rgba(0, 255, 0, 0.5); border-radius: 50%;
+            transform: translate(-50%, -50%);
+            box-shadow: 0 0 10px #0f0;
+        }
+
+        @keyframes blink { 50% { opacity: 0.5; } }
+    </style>
+</head>
+<body>
+
+<div id="rotate-msg">
+    <h1>⚠️ GIRO REQUERIDO ⚠️</h1>
+    <p>Gira tu dispositivo a modo horizontal<br>para iniciar la misión.</p>
+</div>
+
+<canvas id="gameCanvas"></canvas>
+
+<div id="ui-layer">
+    <div class="top-bar">
+        <span>ESCUADRÓN: <span id="p-count">1</span>/2</span>
+        <span>OBJETIVO: <span id="score">0</span>/20 BOTS</span>
+    </div>
+    <div id="center-msg">
+        <h2 id="status-text" class="waiting">ESPERANDO COMPAÑERO...</h2>
+    </div>
+</div>
+
+<div id="joystick-zone">
+    <div id="stick"></div>
+</div>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+    import { getDatabase, ref, set, onValue, onDisconnect, update, remove } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+
+    const firebaseConfig = {
+        apiKey: "AIzaSyDocYp7hkcdqV0D4sIu-qsiR9ofMWMajMA",
+        authDomain: "chat-75851.firebaseapp.com",
+        projectId: "chat-75851",
+        storageBucket: "chat-75851.firebasestorage.app",
+        messagingSenderId: "615045340850",
+        appId: "1:615045340850:web:07a63fe60741d68739b3ab",
+        measurementId: "G-4JRJE1NQ47"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getDatabase(app);
+
+    // --- CONFIGURACIÓN ---
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    
+    // Identidad
+    const myId = "soldado_" + Math.random().toString(36).substr(2, 4);
+    const myRef = ref(db, `players/${myId}`);
+    const playersRef = ref(db, 'players');
+    const botsRef = ref(db, 'bots');
+    const statusRef = ref(db, 'status'); // Para contar bajas compartidas
+
+    // Variables Juego
+    let gridSize = 20; 
+    let w, h, cols, rows;
+    let players = {};
+    let bots = {};
+    let gameActive = false;
+    let isHost = false;
+    let missionKills = 0;
+    
+    // Mi Serpiente
+    let snake = {
+        x: 10, y: 10,
+        dx: 1, dy: 0,
+        trail: [],
+        tail: 5,
+        alive: true,
+        invulnerable: 0 // Ticks de inmunidad
+    };
+
+    // --- INICIO ---
+    function resize() {
+        w = canvas.width = window.innerWidth;
+        h = canvas.height = window.innerHeight;
+        cols = Math.floor(w / gridSize);
+        rows = Math.floor(h / gridSize);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Spawn Seguro
+    function safeSpawn() {
+        snake.x = Math.floor(cols / 2) + (Math.random() > 0.5 ? 2 : -2);
+        snake.y = Math.floor(rows / 2) + (Math.random() > 0.5 ? 2 : -2);
+        snake.trail = [];
+        snake.tail = 5;
+        snake.alive = true;
+        snake.invulnerable = 60; // ~4 segundos a 15fps
+        // Subir a FB
+        update(myRef, {
+            id: myId, x: snake.x, y: snake.y, color: '#0f0', 
+            name: 'TÚ', alive: true
+        });
+    }
+    
+    // Conexión inicial
+    safeSpawn();
+    onDisconnect(myRef).remove();
+
+    // --- SINCRONIZACIÓN ---
+    onValue(playersRef, (snap) => {
+        players = snap.val() || {};
+        const count = Object.keys(players).length;
+        document.getElementById('p-count').innerText = count;
+
+        // Lógica de Inicio
+        const msgEl = document.getElementById('status-text');
+        
+        if (count < 2) {
+            gameActive = false;
+            msgEl.innerText = "ESPERANDO ALIADO...";
+            msgEl.className = "waiting";
+            msgEl.style.display = "block";
+        } else {
+            if (!gameActive) {
+                // Iniciar juego
+                msgEl.innerText = "¡REFUERZOS LLEGADOS! GO GO GO!";
+                msgEl.style.color = "#0f0";
+                setTimeout(() => { msgEl.style.display = "none"; }, 2000);
+                gameActive = true;
+                safeSpawn(); // Respawn al iniciar
+            }
+        }
+
+        // Definir Host (el ID mas bajo manda a los bots)
+        const sorted = Object.keys(players).sort();
+        isHost = (myId === sorted[0]);
+    });
+
+    onValue(botsRef, (snap) => { bots = snap.val() || {}; });
+    
+    onValue(statusRef, (snap) => {
+        const data = snap.val() || { kills: 0 };
+        missionKills = data.kills;
+        document.getElementById('score').innerText = missionKills;
+        
+        if (missionKills >= 20) {
+            gameActive = false;
+            document.getElementById('status-text').innerText = "¡MISIÓN CUMPLIDA! ZONA SEGURA";
+            document.getElementById('status-text').style.display = "block";
+        }
+    });
+
+    // --- GAME LOOP ---
+    function loop() {
+        if (gameActive) {
+            updateSnake();
+            if (isHost) updateBots();
+        }
+        draw();
+        setTimeout(loop, 1000/15); // 15 FPS estilo retro
+    }
+    loop();
+
+    // --- LÓGICA JUGADOR ---
+    function updateSnake() {
+        if (!snake.alive) return;
+
+        // Movimiento
+        snake.x += snake.dx;
+        snake.y += snake.dy;
+
+        // Wrap (Pacman)
+        if (snake.x < 0) snake.x = cols - 1;
+        if (snake.x >= cols) snake.x = 0;
+        if (snake.y < 0) snake.y = rows - 1;
+        if (snake.y >= rows) snake.y = 0;
+
+        // Historia
+        snake.trail.push({x: snake.x, y: snake.y});
+        while (snake.trail.length > snake.tail) snake.trail.shift();
+
+        // Colisión PROPIA
+        if (snake.invulnerable === 0) {
+             for (let i = 0; i < snake.trail.length - 1; i++) {
+                if (snake.trail[i].x === snake.x && snake.trail[i].y === snake.y) die();
+            }
+        } else {
+            snake.invulnerable--;
+        }
+
+        // Subir
+        update(myRef, {
+            x: snake.x, y: snake.y, trail: snake.trail, alive: true, 
+            invulnerable: snake.invulnerable > 0
+        });
+    }
+
+    function die() {
+        snake.alive = false;
+        update(myRef, { alive: false });
+        setTimeout(safeSpawn, 2000); // Respawn automático
+    }
+
+    // --- LÓGICA BOTS (HOST) ---
+    function updateBots() {
+        let currentBots = bots || {};
+        let count = Object.keys(currentBots).length;
+        
+        // Generar hasta 5 bots
+        if (count < 5 && missionKills < 20) {
+            let bid = 'b_' + Date.now() + Math.random();
+            currentBots[bid] = {
+                x: Math.floor(Math.random() * cols), y: Math.floor(Math.random() * rows),
+                dx: 1, dy: 0, trail: [], tail: 5, cd: 0 // cooldown giro
+            };
+        }
+
+        Object.keys(currentBots).forEach(k => {
+            let b = currentBots[k];
+            
+            // IA Básica (Moverse y girar random)
+            b.x += b.dx; b.y += b.dy;
+            if (b.x < 0) b.x = cols-1; if(b.x >= cols) b.x = 0;
+            if (b.y < 0) b.y = rows-1; if(b.y >= rows) b.y = 0;
+
+            b.trail.push({x: b.x, y: b.y});
+            while(b.trail.length > b.tail) b.trail.shift();
+
+            if (b.cd > 0) b.cd--;
+            if (b.cd === 0 && Math.random() < 0.1) {
+                // Girar
+                if (b.dx !== 0) { b.dx = 0; b.dy = (Math.random()>0.5?1:-1); }
+                else { b.dy = 0; b.dx = (Math.random()>0.5?1:-1); }
+                b.cd = 5;
+            }
+
+            // Detectar Colisiones con JUGADORES
+            let botMuere = false;
+            Object.values(players).forEach(p => {
+                if (!p.alive || !p.trail) return;
+                // Si el Bot choca con estela de Jugador -> Bot Muere
+                p.trail.forEach(t => {
+                    if (t.x === b.x && t.y === b.y) botMuere = true;
+                });
+                // Si el Jugador choca con estela de Bot -> Jugador Muere (se maneja en updateSnake de cada cliente)
+            });
+
+            if (botMuere) {
+                delete currentBots[k];
+                update(statusRef, { kills: missionKills + 1 });
+            } else {
+                currentBots[k] = b;
+            }
+        });
+        update(botsRef, currentBots);
+    }
+
+    // --- DIBUJO ---
+    function draw() {
+        // Fondo
+        ctx.fillStyle = '#050505';
+        ctx.fillRect(0, 0, w, h);
+        
+        // Grid Estelar
+        ctx.fillStyle = 'rgba(255,255,255,0.1)';
+        for (let i=0; i<50; i++) {
+             let rx = (Math.sin(i * 123) * 10000) % w;
+             let ry = (Math.cos(i * 456) * 10000) % h;
+             ctx.fillRect(Math.abs(rx), Math.abs(ry), 2, 2);
+        }
+
+        // Bots (Rojos)
+        ctx.fillStyle = '#ff0000';
+        Object.values(bots).forEach(b => {
+            if(b.trail) b.trail.forEach(t => ctx.fillRect(t.x*gridSize, t.y*gridSize, gridSize-2, gridSize-2));
+        });
+
+        // Jugadores
+        Object.values(players).forEach(p => {
+            if (!p.alive) return;
+            // Si es invulnerable, parpadea
+            if (p.invulnerable && Math.floor(Date.now() / 100) % 2 === 0) return;
+
+            ctx.fillStyle = (p.id === myId) ? '#00ff00' : '#00ccff'; // Verde yo, Azul amigo
+            ctx.shadowBlur = 10; ctx.shadowColor = ctx.fillStyle;
+            
+            if(p.trail) {
+                p.trail.forEach((t, i) => {
+                    ctx.fillRect(t.x*gridSize, t.y*gridSize, gridSize-2, gridSize-2);
+                    // Cabeza
+                    if(i === p.trail.length -1) {
+                        ctx.fillStyle = '#fff';
+                        ctx.fillRect(t.x*gridSize+4, t.y*gridSize+4, gridSize-8, gridSize-8);
+                        ctx.fillStyle = (p.id === myId) ? '#00ff00' : '#00ccff';
+                    }
+                });
+            }
+            ctx.shadowBlur = 0;
+            
+            // Nombre
+            ctx.fillStyle = 'white'; ctx.font = "10px monospace";
+            ctx.fillText(p.id === myId ? "TÚ" : "ALIADO", p.x*gridSize, p.y*gridSize - 5);
+        });
+    }
+
+    // --- JOYSTICK LOGIC ---
+    const stickZone = document.getElementById('joystick-zone');
+    const stick = document.getElementById('stick');
+    let startX, startY;
+
+    stickZone.addEventListener('touchstart', e => {
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+    });
+
+    stickZone.addEventListener('touchmove', e => {
+        e.preventDefault(); // Evitar scroll
+        let touchX = e.touches[0].clientX;
+        let touchY = e.touches[0].clientY;
+        
+        let diffX = touchX - startX;
+        let diffY = touchY - startY;
+
+        // Mover visualmente el stick (limitado)
+        let dist = Math.sqrt(diffX*diffX + diffY*diffY);
+        let maxDist = 40;
+        if (dist > maxDist) {
+            diffX = (diffX / dist) * maxDist;
+            diffY = (diffY / dist) * maxDist;
+        }
+        stick.style.transform = `translate(calc(-50% + ${diffX}px), calc(-50% + ${diffY}px))`;
+
+        // Calcular dirección cuadrícula
+        if (Math.abs(diffX) > Math.abs(diffY)) {
+            // Horizontal
+            if (diffX > 10 && snake.dx === 0) { snake.dx = 1; snake.dy = 0; }
+            if (diffX < -10 && snake.dx === 0) { snake.dx = -1; snake.dy = 0; }
+        } else {
+            // Vertical
+            if (diffY > 10 && snake.dy === 0) { snake.dy = 1; snake.dx = 0; }
+            if (diffY < -10 && snake.dy === 0) { snake.dy = -1; snake.dx = 0; }
+        }
+    });
+
+    stickZone.addEventListener('touchend', e => {
+        stick.style.transform = `translate(-50%, -50%)`; // Reset visual
+    });
+
+</script>
+</body>
+</html>
